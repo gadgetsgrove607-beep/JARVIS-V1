@@ -6,6 +6,7 @@ plugins {
 
 dependencies {
     implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+    implementation 'com.alphacephei:vosk-model-en:0.3.75@aar'
     implementation 'net.java.dev.jna:jna:5.18.1@aar'
 }
 
@@ -17,7 +18,7 @@ android {
         applicationId 'com.faishal.jarvis'
         minSdk 26
         targetSdk flutter.targetSdkVersion
-        versionCode 2
+        versionCode 3
         versionName '1.0'
     }
 
