@@ -178,18 +178,25 @@ class _JarvisHomeState extends State<JarvisHome> {
     final p=await SharedPreferences.getInstance();
     final endpoint=TextEditingController(text:p.getString('ai_endpoint')??'');
     final key=TextEditingController(text:p.getString('ai_key')??'');
+    final accessKey=TextEditingController();
     if(!mounted)return;
     showDialog(context:context,builder:(c)=>AlertDialog(
       title:const Text('JARVIS Settings'),
       content:SingleChildScrollView(child:Column(children:[
         TextField(controller:endpoint,decoration:const InputDecoration(labelText:'AI endpoint')),
-        TextField(controller:key,obscureText:true,decoration:const InputDecoration(labelText:'API key')),
+        TextField(controller:key,obscureText:true,decoration:const InputDecoration(labelText:'AI API key')),
+        TextField(controller:accessKey,obscureText:true,decoration:const InputDecoration(labelText:'Picovoice AccessKey (wake word)')),
         const SizedBox(height:16),
         const Text('Accessibility permission is required for phone UI automation.')
       ])),
       actions:[
         TextButton(onPressed:() async {await NativeBridge.call('openAccessibilitySettings');},child:const Text('Accessibility')),
-        TextButton(onPressed:() async {await p.setString('ai_endpoint',endpoint.text.trim());await p.setString('ai_key',key.text.trim());if(c.mounted)Navigator.pop(c);},child:const Text('SAVE'))
+        TextButton(onPressed:() async {
+          await p.setString('ai_endpoint',endpoint.text.trim());
+          await p.setString('ai_key',key.text.trim());
+          await NativeBridge.call('setPorcupineAccessKey', accessKey.text.trim());
+          if(c.mounted)Navigator.pop(c);
+        },child:const Text('SAVE'))
       ]));
   }
 }
