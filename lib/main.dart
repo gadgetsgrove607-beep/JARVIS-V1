@@ -73,8 +73,11 @@ class _JarvisHomeState extends State<JarvisHome> {
     try {
       final v=await NativeBridge.call('isAccessibilityEnabled');
       setState(()=>accessibility=v==true);
-      if (v==true) await _startWake();
+    }
     } catch (_) {}
+    // Wake word is independent of Accessibility permission.
+    // Accessibility is only required for phone UI automation.
+    await _startWake();
   }
 
   Future<void> _startWake() async {
