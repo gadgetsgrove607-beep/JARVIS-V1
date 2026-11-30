@@ -16,15 +16,9 @@ android {
         versionName '1.0'
     }
 
-    signingConfigs {
-        release {
-            signingConfig signingConfigs.debug
-        }
-    }
-
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            signingConfig signingConfigs.debug
         }
     }
 
