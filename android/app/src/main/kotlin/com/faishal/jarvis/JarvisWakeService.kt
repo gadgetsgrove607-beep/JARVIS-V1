@@ -206,7 +206,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     private fun normalize(text: String): String {
         return text.lowercase(Locale.US)
             .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\s+"), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
     }
 
