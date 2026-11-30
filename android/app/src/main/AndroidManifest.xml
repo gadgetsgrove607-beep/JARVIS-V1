@@ -47,7 +47,6 @@
             android:name=".JarvisWakeService"
             android:exported="false"
             android:foregroundServiceType="microphone"
-            android:process=":voice"
             android:stopWithTask="false"/>
 
         <meta-data
