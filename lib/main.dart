@@ -11,18 +11,15 @@ void main() => runApp(const JarvisApp());
 
 class NativeBridge {
   static const MethodChannel _ch = MethodChannel('com.faishal.jarvis/control');
-  static Future<dynamic> call(String method, [dynamic args]) =>
-      _ch.invokeMethod(method, args);
+  static Future<dynamic> call(String method, [dynamic args]) => _ch.invokeMethod(method, args);
 }
 
 class JarvisApp extends StatelessWidget {
   const JarvisApp({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
-    debugShowCheckedModeBanner: false,
-    title: 'JARVIS',
-    theme: ThemeData.dark(useMaterial3: true),
-    home: const JarvisHome(),
+    debugShowCheckedModeBanner: false, title: 'JARVIS',
+    theme: ThemeData.dark(useMaterial3: true), home: const JarvisHome(),
   );
 }
 
@@ -35,23 +32,65 @@ class _JarvisHomeState extends State<JarvisHome> {
   final speech = stt.SpeechToText();
   final tts = FlutterTts();
   final command = TextEditingController();
-  bool listening=false, busy=false, accessibility=false;
-  String status='READY';
-  String last='';
+  bool listening=false, busy=false, accessibility=false, wakeEnabled=false;
+  String status='READY', last='';
 
   @override
-  void initState() { super.initState(); _refreshAccessibility(); }
+  void initState() {
+    super.initState();
+    NativeBridge._ch.setMethodCallHandler((call) async {
+      if (call.method == 'wakeCommand') {
+        final text = (call.arguments ?? '').toString().trim();
+        if (text.isNotEmpty) await _run(text);
+      }
+    });
+    _refreshAccessibility();
+    _setupVoice();
+  }
+
+  Future<void> _setupVoice() async {
+    try {
+      await tts.setLanguage('en-IN');
+      await tts.setSpeechRate(.48);
+      await tts.setPitch(.94);
+      final voices = await tts.getVoices;
+      if (voices is List) {
+        for (final v in voices) {
+          if (v is Map) {
+            final name = (v['name'] ?? '').toString().toLowerCase();
+            final locale = (v['locale'] ?? '').toString().toLowerCase();
+            if (locale.startsWith('en') && (name.contains('male') || name.contains('man'))) {
+              await tts.setVoice({'name': v['name'], 'locale': v['locale']});
+              break;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  }
 
   Future<void> _refreshAccessibility() async {
     try {
       final v=await NativeBridge.call('isAccessibilityEnabled');
       setState(()=>accessibility=v==true);
+      if (v==true) await _startWake();
+    } catch (_) {}
+  }
+
+  Future<void> _startWake() async {
+    try {
+      final mic = await Permission.microphone.request();
+      if (!mic.isGranted) return;
+      if (await Permission.notification.isDenied) await Permission.notification.request();
+      await NativeBridge.call('startWakeService');
+      if (mounted) setState(() => wakeEnabled=true);
     } catch (_) {}
   }
 
   Future<void> _say(String s) async {
     await tts.setLanguage('en-IN');
     await tts.setSpeechRate(.48);
+    await tts.setPitch(.94);
     await tts.speak(s);
   }
 
@@ -76,12 +115,12 @@ class _JarvisHomeState extends State<JarvisHome> {
       final action=await _parse(text);
       setState(()=>status='EXECUTING');
       final result=await NativeBridge.call('executeActions', jsonEncode(action));
-      final msg=(result is String && result.isNotEmpty) ? result : 'Command complete.';
+      final msg=(result is String && result.isNotEmpty) ? result : 'Done.';
       setState(()=>status='DONE');
       await _say(msg);
     } catch(e) {
       setState(()=>status='ERROR');
-      await _say('Command complete nahi hua.');
+      await _say('I could not complete that command.');
     } finally { setState(()=>busy=false); }
   }
 
@@ -94,23 +133,18 @@ class _JarvisHomeState extends State<JarvisHome> {
     else if (t.contains('whatsapp')) app='com.whatsapp';
     else if (t.contains('settings')) app='com.android.settings';
 
-    if (app != null && (t.contains('open') || t.contains('khol') || t.contains('launch'))) {
-      return {'actions':[{'type':'open_app','package':app}]};
-    }
+    if (app != null && (t.contains('open') || t.contains('khol') || t.contains('launch'))) return {'actions':[{'type':'open_app','package':app}]};
     if (t.contains('back') || t.contains('peeche')) return {'actions':[{'type':'back'}]};
     if (t.contains('home')) return {'actions':[{'type':'home'}]};
-    if (t.contains('scroll') && (t.contains('down') || t.contains('neeche')))
-      return {'actions':[{'type':'scroll','direction':'down'}]};
-    if (t.contains('scroll') && (t.contains('up') || t.contains('upar')))
-      return {'actions':[{'type':'scroll','direction':'up'}]};
+    if (t.contains('scroll') && (t.contains('down') || t.contains('neeche'))) return {'actions':[{'type':'scroll','direction':'down'}]};
+    if (t.contains('scroll') && (t.contains('up') || t.contains('upar'))) return {'actions':[{'type':'scroll','direction':'up'}]};
     final m=RegExp(r'(?:type|likho|likh do|message)\s+(.+)',caseSensitive:false).firstMatch(text);
     if (m != null) return {'actions':[{'type':'type_text','text':m.group(1)}]};
-    final endpoint=(await SharedPreferences.getInstance()).getString('ai_endpoint');
-    final key=(await SharedPreferences.getInstance()).getString('ai_key');
+    final prefs=await SharedPreferences.getInstance();
+    final endpoint=prefs.getString('ai_endpoint'), key=prefs.getString('ai_key');
     if (endpoint != null && endpoint.isNotEmpty) {
       final headers={'Content-Type':'application/json', if(key!=null && key.isNotEmpty)'Authorization':'Bearer $key'};
-      final body=jsonEncode({'command':text,'response_format':'jarvis_actions'});
-      final r=await http.post(Uri.parse(endpoint),headers:headers,body:body).timeout(const Duration(seconds:20));
+      final r=await http.post(Uri.parse(endpoint),headers:headers,body:jsonEncode({'command':text,'response_format':'jarvis_actions'})).timeout(const Duration(seconds:20));
       if(r.statusCode>=200 && r.statusCode<300) return Map<String,dynamic>.from(jsonDecode(r.body));
     }
     throw Exception('Unsupported command');
@@ -135,6 +169,7 @@ class _JarvisHomeState extends State<JarvisHome> {
       SizedBox(width:double.infinity,height:52,child:FilledButton.icon(onPressed:busy?null:_listen,icon:Icon(listening?Icons.stop:Icons.mic),label:Text(listening?'STOP LISTENING':'TALK TO JARVIS'))),
       const SizedBox(height:12),
       Text(accessibility?'ACCESSIBILITY: ENABLED':'ACCESSIBILITY: DISABLED',style:TextStyle(fontSize:12,color:accessibility?Colors.greenAccent:Colors.orangeAccent)),
+      if (wakeEnabled) const Padding(padding:EdgeInsets.only(top:6),child:Text('WAKE WORD: ON',style:TextStyle(fontSize:11,color:Colors.cyanAccent))),
       const Spacer(),
     ])),
   );
