@@ -1,5 +1,10 @@
 package com.faishal.jarvis
 
+import ai.picovoice.porcupine.Porcupine
+import ai.picovoice.porcupine.PorcupineException
+import ai.picovoice.porcupine.PorcupineManager
+import ai.picovoice.porcupine.PorcupineManagerCallback
+import ai.picovoice.porcupine.PorcupineManagerErrorCallback
 import android.app.*
 import android.content.Intent
 import android.os.*
@@ -8,22 +13,21 @@ import android.speech.tts.TextToSpeech
 import java.util.Locale
 
 class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
+
     companion object {
         const val EXTRA_COMMAND = "command"
         private const val CHANNEL_ID = "jarvis_wake"
         private const val NOTIFICATION_ID = 4101
-        private const val WAKE_COOLDOWN_MS = 700L
-        private const val COMMAND_LISTEN_DELAY_MS = 450L
-        private const val RESTART_DELAY_MS = 350L
+        private const val COMMAND_DELAY_MS = 450L
+        private const val WAKE_RESTART_DELAY_MS = 500L
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var recognizer: SpeechRecognizer? = null
+    private var porcupineManager: PorcupineManager? = null
+    private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var waitingForCommand = false
-    private var restarting = false
-    private var wakeHandledInCurrentSession = false
-    private var lastWakeTime = 0L
+    private var wakeStarted = false
 
     override fun onCreate() {
         super.onCreate()
@@ -32,8 +36,12 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification("Listening for “Hey JARVIS”"))
-        startListening()
+        startForeground(NOTIFICATION_ID, buildNotification("Wake word: JARVIS"))
+
+        if (!wakeStarted) {
+            startPorcupine()
+        }
+
         return START_STICKY
     }
 
@@ -65,151 +73,133 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
             .build()
     }
 
-    private fun startListening() {
-        if (restarting) return
+    private fun accessKey(): String {
+        return getSharedPreferences(
+            MainActivity.PREFS_NAME,
+            MODE_PRIVATE
+        ).getString(MainActivity.PORCUPINE_ACCESS_KEY, "")?.trim().orEmpty()
+    }
 
+    private fun startPorcupine() {
         handler.post {
+            if (wakeStarted || waitingForCommand) return@post
+
+            val key = accessKey()
+            if (key.isEmpty()) {
+                updateNotification("Set Picovoice AccessKey in JARVIS Settings")
+                return@post
+            }
+
             try {
-                if (!SpeechRecognizer.isRecognitionAvailable(this)) return@post
-
-                recognizer?.destroy()
-                wakeHandledInCurrentSession = false
-
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-                recognizer?.setRecognitionListener(this)
-
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(
-                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                porcupineManager?.delete()
+                porcupineManager = PorcupineManager.Builder()
+                    .setAccessKey(key)
+                    .setKeyword(Porcupine.BuiltInKeyword.JARVIS)
+                    .setSensitivity(0.55f)
+                    .setErrorCallback(object : PorcupineManagerErrorCallback {
+                        override fun invoke(error: PorcupineException) {
+                            updateNotification("Wake engine error")
+                            handler.postDelayed({
+                                stopPorcupine()
+                                startPorcupine()
+                            }, 1500L)
+                        }
+                    })
+                    .build(
+                        applicationContext,
+                        PorcupineManagerCallback {
+                            onWakeWordDetected()
+                        }
                     )
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-                }
 
-                recognizer?.startListening(intent)
+                porcupineManager?.start()
+                wakeStarted = true
+                updateNotification("Listening for “Jarvis”")
             } catch (_: Exception) {
-                scheduleRestart(1000L)
+                wakeStarted = false
+                updateNotification("Wake engine unavailable")
+                handler.postDelayed({
+                    startPorcupine()
+                }, 1500L)
             }
         }
     }
 
-    private fun scheduleRestart(delay: Long = RESTART_DELAY_MS) {
-        if (restarting) return
-
-        restarting = true
-        handler.postDelayed({
-            restarting = false
-            startListening()
-        }, delay)
-    }
-
-    private fun normalize(s: String): String {
-        return s.lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-    }
-
-    private fun stripWakeWord(raw: String): String? {
-        val t = normalize(raw)
-        val patterns = listOf(
-            "hey jarvis",
-            "hi jarvis",
-            "hello jarvis",
-            "okay jarvis",
-            "ok jarvis",
-            "jarvis"
-        )
-
-        for (p in patterns) {
-            val index = t.indexOf(p)
-            if (index >= 0) {
-                return t.substring(index + p.length).trim()
-            }
-        }
-
-        return null
-    }
-
-    private fun handleSpeech(raw: String) {
-        val now = System.currentTimeMillis()
-
-        if (!waitingForCommand && now - lastWakeTime < WAKE_COOLDOWN_MS) {
-            return
-        }
-
-        val commandAfterWake = stripWakeWord(raw)
-
-        if (!waitingForCommand && commandAfterWake == null) {
-            return
-        }
-
-        if (commandAfterWake != null && commandAfterWake.isNotEmpty()) {
-            lastWakeTime = now
-            waitingForCommand = false
-            wakeHandledInCurrentSession = true
-            stopRecognition()
-            launchJarvis(commandAfterWake)
-            scheduleRestart(600L)
-            return
-        }
-
-        if (commandAfterWake != null && commandAfterWake.isEmpty()) {
-            if (wakeHandledInCurrentSession) return
-
-            lastWakeTime = now
-            wakeHandledInCurrentSession = true
-            waitingForCommand = true
-            stopRecognition()
-
-            updateNotification("Active — listening for your command")
-
-            // Wake acknowledgement is deliberately short so command listening
-            // starts quickly instead of creating a long dead period.
-            speak("Yes", COMMAND_LISTEN_DELAY_MS)
-            return
-        }
-
-        if (waitingForCommand) {
-            val command = normalize(raw)
-
-            if (command.isNotEmpty()) {
-                waitingForCommand = false
-                launchJarvis(command)
-                updateNotification("Listening for “Hey JARVIS”")
-                scheduleRestart(600L)
-            }
-        }
-    }
-
-    private fun stopRecognition() {
+    private fun stopPorcupine() {
         try {
-            recognizer?.cancel()
+            porcupineManager?.stop()
         } catch (_: Exception) {
         }
+        wakeStarted = false
     }
 
-    private fun speak(text: String, restartAfterMs: Long) {
+    private fun onWakeWordDetected() {
+        handler.post {
+            if (waitingForCommand) return@post
+
+            stopPorcupine()
+            waitingForCommand = true
+            updateNotification("JARVIS active — listening for command")
+
+            speak("Yes") {
+                startCommandRecognition()
+            }
+        }
+    }
+
+    private fun speak(text: String, after: () -> Unit) {
         handler.post {
             try {
                 tts?.speak(
                     text,
                     TextToSpeech.QUEUE_FLUSH,
                     null,
-                    "jarvis_tts_" + System.currentTimeMillis()
+                    "jarvis_" + System.currentTimeMillis()
                 )
             } catch (_: Exception) {
             }
 
-            handler.postDelayed({
-                if (waitingForCommand) {
-                    startListening()
-                }
-            }, restartAfterMs)
+            handler.postDelayed(after, COMMAND_DELAY_MS)
         }
+    }
+
+    private fun startCommandRecognition() {
+        if (!waitingForCommand) return
+
+        try {
+            speechRecognizer?.destroy()
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            speechRecognizer?.setRecognitionListener(this)
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            }
+
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            returnToWakeMode(700L)
+        }
+    }
+
+    private fun returnToWakeMode(delay: Long = WAKE_RESTART_DELAY_MS) {
+        waitingForCommand = false
+
+        try {
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {
+        }
+
+        handler.postDelayed({
+            updateNotification("Listening for “Jarvis”")
+            startPorcupine()
+        }, delay)
     }
 
     private fun launchJarvis(command: String) {
@@ -228,10 +218,54 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         }
     }
 
-    private fun updateNotification(text: String) {
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(text))
+    private fun normalize(text: String): String {
+        return text.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
+
+    private fun finishCommand(raw: String?) {
+        val command = normalize(raw.orEmpty())
+
+        if (command.isEmpty()) {
+            returnToWakeMode()
+            return
+        }
+
+        waitingForCommand = false
+        launchJarvis(command)
+
+        handler.postDelayed({
+            updateNotification("Listening for “Jarvis”")
+            startPorcupine()
+        }, WAKE_RESTART_DELAY_MS)
+    }
+
+    override fun onResults(results: Bundle?) {
+        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        finishCommand(list?.firstOrNull())
+    }
+
+    override fun onPartialResults(partialResults: Bundle?) {
+        // Partial results are intentionally ignored. They must not restart the mic.
+    }
+
+    override fun onEndOfSpeech() {
+        // Final result/error controls the next state.
+    }
+
+    override fun onError(error: Int) {
+        if (waitingForCommand) {
+            returnToWakeMode(500L)
+        }
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
@@ -252,70 +286,25 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         }
     }
 
-    override fun onReadyForSpeech(params: Bundle?) {}
-
-    override fun onBeginningOfSpeech() {}
-
-    override fun onRmsChanged(rmsdB: Float) {}
-
-    override fun onBufferReceived(buffer: ByteArray?) {}
-
-    override fun onEndOfSpeech() {
-        // Restart only after the current recognition session has actually ended.
-        if (!waitingForCommand) {
-            scheduleRestart(RESTART_DELAY_MS)
-        }
-    }
-
-    override fun onError(error: Int) {
-        if (waitingForCommand) {
-            // Give the user a little more time to start the command.
-            scheduleRestart(300L)
-        } else {
-            scheduleRestart(if (error == SpeechRecognizer.ERROR_NO_MATCH) 250L else 700L)
-        }
-    }
-
-    override fun onResults(results: Bundle?) {
-        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        val text = list?.firstOrNull()
-
-        if (text != null) {
-            handleSpeech(text)
-        }
-
-        // Do not blindly restart here. onEndOfSpeech/onError already handles
-        // the recognition lifecycle. This prevents duplicate mic sessions.
-    }
-
-    override fun onPartialResults(partialResults: Bundle?) {
-        val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        val text = list?.firstOrNull() ?: return
-
-        // Partial results are used ONLY for early wake-word detection.
-        // They must not repeatedly trigger/cancel/restart recognition.
-        if (!waitingForCommand &&
-            !wakeHandledInCurrentSession &&
-            stripWakeWord(text) != null
-        ) {
-            handleSpeech(text)
-        }
-    }
-
-    override fun onEvent(eventType: Int, params: Bundle?) {}
-
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        stopPorcupine()
 
         try {
-            recognizer?.destroy()
+            porcupineManager?.delete()
+        } catch (_: Exception) {
+        }
+
+        try {
+            speechRecognizer?.destroy()
         } catch (_: Exception) {
         }
 
         tts?.stop()
         tts?.shutdown()
 
-        recognizer = null
+        porcupineManager = null
+        speechRecognizer = null
         tts = null
 
         super.onDestroy()
