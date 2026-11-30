@@ -80,7 +80,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
     private fun normalize(s: String) = s.lowercase(Locale.US)
         .replace(Regex("[^a-z0-9 ]"), " ")
-        .replace(Regex("\s+"), " ").trim()
+        .replace(Regex("\\s+"), " ").trim()
 
     private fun stripWakeWord(raw: String): String? {
         val t = normalize(raw)
