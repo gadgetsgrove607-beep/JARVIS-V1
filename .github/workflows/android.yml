@@ -1,8 +1,8 @@
-name: Build JARVIS APK
+name: JARVIS V2 Android
 on:
-  workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches: ["jarvis-v2", "main"]
+  workflow_dispatch:
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -13,8 +13,10 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - run: flutter analyze
+        continue-on-error: true
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
-          name: JARVIS-release-apk
+          name: jarvis-v2-release
           path: build/app/outputs/flutter-apk/app-release.apk
