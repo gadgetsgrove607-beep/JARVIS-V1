@@ -1,83 +1,26 @@
 plugins {
-    id 'com.android.application'
-    id 'kotlin-android'
-    id 'dev.flutter.flutter-gradle-plugin'
+    id "com.android.application"
+    id "org.jetbrains.kotlin.android"
+    id "dev.flutter.flutter-gradle-plugin"
 }
-
-configurations {
-    voskModel
-}
-
-dependencies {
-    implementation 'com.alphacephei:vosk-android:0.3.75@aar'
-    implementation 'net.java.dev.jna:jna:5.18.1@aar'
-
-    // Model is used only as a build-time asset source.
-    // It must NOT be added as implementation because its AAR namespace
-    // is org.vosk, which conflicts with vosk-android.
-    voskModel 'com.alphacephei:vosk-model-en:0.3.75@aar'
-}
-
-def unpackVoskModel = tasks.register('unpackVoskModel') {
-    inputs.files(configurations.voskModel)
-    outputs.dir(file("${projectDir}/src/main/assets"))
-
-    doFirst {
-        def assetsDir = file("${projectDir}/src/main/assets")
-        if (assetsDir.exists()) {
-            delete file("${assetsDir}/model-en-us")
-        }
-        assetsDir.mkdirs()
-    }
-
-    doLast {
-        configurations.voskModel.each { aar ->
-            copy {
-                from(zipTree(aar)) {
-                    include 'assets/model-en-us/**'
-                }
-                into(file("${projectDir}/src/main/assets"))
-                eachFile { details ->
-                    details.path = details.path.replaceFirst(/^assets\\//, '')
-                }
-                includeEmptyDirs = false
-            }
-        }
-    }
-}
-
-tasks.named('preBuild').configure {
-    dependsOn(unpackVoskModel)
-}
-
 android {
-    namespace 'com.faishal.jarvis'
-    compileSdk flutter.compileSdkVersion
-
+    namespace = "com.faishal.jarvisv2"
+    compileSdk = flutter.compileSdkVersion
     defaultConfig {
-        applicationId 'com.faishal.jarvis'
-        minSdk 26
-        targetSdk flutter.targetSdkVersion
-        versionCode 4
-        versionName '1.0'
+        applicationId = "com.faishal.jarvisv2"
+        minSdk = 24
+        targetSdk = 35
+        versionCode = 1
+        versionName = "2.0.0"
     }
-
-    buildTypes {
-        release {
-            signingConfig signingConfigs.debug
-        }
-    }
-
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
-
     kotlinOptions {
-        jvmTarget = '17'
+        jvmTarget = "17"
     }
 }
-
 flutter {
-    source '../..'
+    source = "../.."
 }
