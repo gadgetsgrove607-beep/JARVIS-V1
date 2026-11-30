@@ -28,10 +28,13 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     private val handler = Handler(Looper.getMainLooper())
+
     private var model: Model? = null
+    private var wakeEngine: WakeWordEngine? = null
     private var speechService: SpeechService? = null
     private var recognizer: Recognizer? = null
     private var tts: TextToSpeech? = null
+
     private var waitingForCommand = false
     private var serviceReady = false
     private var modelUnpackStarted = false
@@ -41,14 +44,6 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         super.onCreate()
         createNotificationChannel()
         tts = TextToSpeech(this, this)
-
-        /*
-         * The English model is packaged inside the APK by the
-         * com.alphacephei:vosk-model-en dependency.
-         *
-         * StorageService copies it to app external files and uses the
-         * bundled uuid to avoid copying it again on every service start.
-         */
         prepareBundledModel()
     }
 
@@ -61,8 +56,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
             )
         )
 
-        if (serviceReady && speechService == null && !waitingForCommand) {
-            startWakeRecognition()
+        if (serviceReady && wakeEngine == null && !waitingForCommand) {
+            startWakeEngine()
         }
 
         return START_STICKY
@@ -135,7 +130,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
                 model = loadedModel
                 serviceReady = true
                 updateNotification("Listening for “Hey Jarvis”")
-                startWakeRecognition()
+                startWakeEngine()
                 Log.i(TAG, "Bundled Vosk model ready")
             },
             { exception ->
@@ -158,26 +153,26 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         }, 5000L)
     }
 
-    private fun startWakeRecognition() {
+    private fun startWakeEngine() {
         if (!serviceReady || model == null || waitingForCommand) return
-
-        stopSpeechService()
+        if (wakeEngine != null) return
 
         try {
             val localModel = model ?: return
-
-            recognizer = Recognizer(localModel, SAMPLE_RATE)
-            speechService = SpeechService(recognizer, SAMPLE_RATE)
-
-            waitingForCommand = false
-            speechService?.startListening(this)
+            wakeEngine = WakeWordEngine(localModel) {
+                onWakeDetected()
+            }.also {
+                it.start()
+            }
 
             updateNotification("Listening for “Hey Jarvis”")
-            Log.i(TAG, "Wake recognition started")
+            Log.i(TAG, "WakeWordEngine started")
         } catch (e: Exception) {
-            Log.e(TAG, "Wake recognition start failed", e)
+            wakeEngine?.stop()
+            wakeEngine = null
+            Log.e(TAG, "WakeWordEngine start failed", e)
             updateNotification("Microphone unavailable — retrying")
-            handler.postDelayed({ startWakeRecognition() }, 2000L)
+            handler.postDelayed({ startWakeEngine() }, 1500L)
         }
     }
 
@@ -186,7 +181,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
         if (!serviceReady || localModel == null) {
             waitingForCommand = false
-            startWakeRecognition()
+            wakeEngine?.resume()
+            startWakeEngine()
             return
         }
 
@@ -202,7 +198,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         } catch (e: Exception) {
             Log.e(TAG, "Command recognition start failed", e)
             waitingForCommand = false
-            handler.postDelayed({ startWakeRecognition() }, 700L)
+            wakeEngine?.resume()
+            handler.postDelayed({ startWakeEngine() }, 700L)
         }
     }
 
@@ -242,24 +239,22 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
             .trim()
     }
 
-    private fun containsWakeWord(text: String): Boolean {
-        val t = normalize(text)
-
-        return t == "hey jarvis" ||
-            t.contains("hey jarvis") ||
-            t.contains("hey jars")
-    }
-
     private fun onWakeDetected() {
         handler.post {
             if (waitingForCommand) return@post
 
+            // Release the raw AudioRecord microphone before starting
+            // the command recognizer.
+            wakeEngine?.pause()
             waitingForCommand = true
             stopSpeechService()
+
             updateNotification("JARVIS active — listening for command")
 
             speak("Yes") {
-                startCommandRecognition()
+                if (waitingForCommand) {
+                    startCommandRecognition()
+                }
             }
         }
     }
@@ -284,19 +279,21 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     private fun finishCommand(raw: String?) {
         val command = normalize(raw.orEmpty())
 
+        stopSpeechService()
+        waitingForCommand = false
+
         if (command.isEmpty()) {
-            waitingForCommand = false
-            handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
+            wakeEngine?.resume()
+            updateNotification("Listening for “Hey Jarvis”")
             return
         }
 
-        waitingForCommand = false
-        stopSpeechService()
         launchJarvis(command)
 
+        // Resume wake detection after the command recognizer is fully closed.
         handler.postDelayed({
+            wakeEngine?.resume()
             updateNotification("Listening for “Hey Jarvis”")
-            startWakeRecognition()
         }, RESTART_DELAY_MS)
     }
 
@@ -318,42 +315,40 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     override fun onPartialResult(hypothesis: String) {
-        if (!waitingForCommand && containsWakeWord(extractText(hypothesis))) {
-            onWakeDetected()
-        }
+        // Command recognition is handled only after wakeEngine.pause().
+        // Ignore partial command text here; wakeEngine owns wake detection.
     }
 
     override fun onResult(hypothesis: String) {
-        val text = extractText(hypothesis)
-
-        if (!waitingForCommand) {
-            if (containsWakeWord(text)) onWakeDetected()
-            return
-        }
-
-        finishCommand(text)
+        if (!waitingForCommand) return
+        finishCommand(extractText(hypothesis))
     }
 
     override fun onFinalResult(hypothesis: String) {
-        if (waitingForCommand) {
-            finishCommand(extractText(hypothesis))
-        }
+        if (!waitingForCommand) return
+        finishCommand(extractText(hypothesis))
     }
 
     override fun onError(exception: Exception) {
-        Log.e(TAG, "Vosk audio error", exception)
+        Log.e(TAG, "Vosk command audio error", exception)
 
-        if (!waitingForCommand) {
-            handler.postDelayed({ startWakeRecognition() }, 1000L)
-        } else {
-            waitingForCommand = false
-            handler.postDelayed({ startWakeRecognition() }, 700L)
-        }
+        stopSpeechService()
+        waitingForCommand = false
+        wakeEngine?.resume()
+
+        handler.postDelayed({
+            if (serviceReady) {
+                updateNotification("Listening for “Hey Jarvis”")
+                startWakeEngine()
+            }
+        }, RESTART_DELAY_MS)
     }
 
     override fun onTimeout() {
+        stopSpeechService()
         waitingForCommand = false
-        handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
+        wakeEngine?.resume()
+        updateNotification("Listening for “Hey Jarvis”")
     }
 
     override fun onInit(status: Int) {
@@ -382,6 +377,9 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         stopSpeechService()
+
+        wakeEngine?.stop()
+        wakeEngine = null
 
         try {
             model?.close()
