@@ -3,43 +3,57 @@ package com.faishal.jarvis
 import android.app.*
 import android.content.Intent
 import android.os.*
-import android.speech.*
 import android.speech.tts.TextToSpeech
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
-import android.content.pm.PackageManager
-import com.openwakeword.OpenWakeWord
+import android.util.Log
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import java.util.zip.ZipInputStream
 
 class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
 
     companion object {
         const val EXTRA_COMMAND = "command"
+        private const val TAG = "JARVIS_VOSK"
         private const val CHANNEL_ID = "jarvis_wake"
         private const val NOTIFICATION_ID = 4101
-        private const val COMMAND_DELAY_MS = 450L
-        private const val WAKE_RESTART_DELAY_MS = 500L
+        private const val MODEL_NAME = "vosk-model-small-en-us-0.15"
+        private const val MODEL_URL =
+            "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+        private const val SAMPLE_RATE = 16000f
+        private const val COMMAND_DELAY_MS = 550L
+        private const val RESTART_DELAY_MS = 400L
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var wakeDetector: OpenWakeWord? = null
-    private var speechRecognizer: SpeechRecognizer? = null
+    private var model: Model? = null
+    private var speechService: SpeechService? = null
+    private var recognizer: Recognizer? = null
     private var tts: TextToSpeech? = null
     private var waitingForCommand = false
-    private var wakeStarted = false
+    private var serviceReady = false
+    private var modelLoading = false
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         tts = TextToSpeech(this, this)
+        Thread { prepareModel() }.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification("Wake word: Hey Jarvis"))
+        startForeground(NOTIFICATION_ID, buildNotification("Starting offline voice engine"))
 
-        if (!wakeStarted) {
-            startWakeDetector()
+        if (serviceReady && speechService == null && !waitingForCommand) {
+            startWakeRecognition()
         }
 
         return START_STICKY
@@ -56,8 +70,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     private fun updateNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     private fun buildNotification(text: String): Notification {
@@ -78,110 +92,216 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
             .build()
     }
 
-    private fun startWakeDetector() {
-        handler.post {
-            if (!hasWorkingMicrophone()) {
-                wakeStarted = false
-                updateNotification("Microphone unavailable — check permission")
-                handler.postDelayed({ startWakeDetector() }, 3000L)
-                return@post
-            }
-            if (wakeStarted || waitingForCommand) return@post
+    private fun prepareModel() {
+        try {
+            val modelDir = File(filesDir, MODEL_NAME)
+            val modelConfig = File(modelDir, "conf/model.conf")
 
-            try {
-                wakeDetector?.stop()
-                wakeDetector?.release()
-                wakeDetector = OpenWakeWord.Builder(applicationContext)
-                    .setModel(OpenWakeWord.BuiltInModel.HEY_JARVIS)
-                    .setThreshold(0.35f)
-                    .setDebounceMs(2000L)
-                    .build()
-
-                wakeDetector?.start {
-                    onWakeWordDetected()
+            if (!modelConfig.exists()) {
+                handler.post {
+                    modelLoading = true
+                    updateNotification("Downloading offline voice model (40 MB)")
                 }
 
-                wakeStarted = true
+                downloadAndExtractModel(modelDir)
+            }
+
+            handler.post {
+                updateNotification("Loading offline voice model")
+            }
+
+            val loadedModel = Model(modelDir.absolutePath)
+
+            synchronized(this) {
+                model = loadedModel
+                serviceReady = true
+                modelLoading = false
+            }
+
+            handler.post {
                 updateNotification("Listening for “Hey Jarvis”")
-                scheduleWakeEngineRecovery()
-            } catch (_: Exception) {
-                wakeStarted = false
-                updateNotification("Wake engine unavailable")
-                handler.postDelayed({
-                    startWakeDetector()
-                }, 1500L)
+                startWakeRecognition()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Model initialization failed", e)
+            handler.post {
+                modelLoading = false
+                serviceReady = false
+                updateNotification("Voice model error — retrying")
+                handler.postDelayed({ Thread { prepareModel() }.start() }, 5000L)
             }
         }
     }
 
-    private fun hasWorkingMicrophone(): Boolean {
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            return false
+    private fun downloadAndExtractModel(targetDir: File) {
+        val zipFile = File(cacheDir, "$MODEL_NAME.zip")
+
+        val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15000
+            readTimeout = 30000
+            requestMethod = "GET"
+            connect()
         }
 
-        val minBuffer = AudioRecord.getMinBufferSize(
-            16000,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
+        if (connection.responseCode !in 200..299) {
+            throw IllegalStateException("Model download failed: HTTP ${connection.responseCode}")
+        }
 
-        if (minBuffer <= 0) return false
+        BufferedInputStream(connection.inputStream).use { input ->
+            FileOutputStream(zipFile).use { output ->
+                val buffer = ByteArray(32 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                    total += read
+                    if (total % (1024 * 1024) < read) {
+                        val mb = total / (1024 * 1024)
+                        handler.post {
+                            updateNotification("Downloading voice model: ${mb} MB")
+                        }
+                    }
+                }
+            }
+        }
 
+        connection.disconnect()
+
+        if (targetDir.exists()) targetDir.deleteRecursively()
+        targetDir.mkdirs()
+
+        ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zip ->
+            var entry = zip.nextEntry
+            val prefix = "$MODEL_NAME/"
+
+            while (entry != null) {
+                val rawName = entry.name
+                if (rawName.startsWith(prefix)) {
+                    val relative = rawName.removePrefix(prefix)
+                    if (relative.isNotEmpty()) {
+                        val out = File(targetDir, relative)
+                        val canonicalTarget = targetDir.canonicalPath + File.separator
+                        if (!out.canonicalPath.startsWith(canonicalTarget)) {
+                            throw SecurityException("Unsafe model path")
+                        }
+
+                        if (entry.isDirectory) {
+                            out.mkdirs()
+                        } else {
+                            out.parentFile?.mkdirs()
+                            FileOutputStream(out).use { output ->
+                                val buffer = ByteArray(32 * 1024)
+                                while (true) {
+                                    val read = zip.read(buffer)
+                                    if (read <= 0) break
+                                    output.write(buffer, 0, read)
+                                }
+                            }
+                        }
+                    }
+                }
+                zip.closeEntry()
+                entry = zip.nextEntry
+            }
+        }
+
+        zipFile.delete()
+
+        if (!File(targetDir, "conf/model.conf").exists()) {
+            throw IllegalStateException("Downloaded model is incomplete")
+        }
+    }
+
+    private fun startWakeRecognition() {
+        if (!serviceReady || waitingForCommand) return
+
+        stopSpeechService()
+
+        try {
+            recognizer = Recognizer(model, SAMPLE_RATE)
+            speechService = SpeechService(recognizer, SAMPLE_RATE)
+
+            waitingForCommand = false
+            speechService?.startListening(this)
+            updateNotification("Listening for “Hey Jarvis”")
+            Log.i(TAG, "Wake recognition started")
+        } catch (e: Exception) {
+            Log.e(TAG, "Wake recognition start failed", e)
+            updateNotification("Microphone unavailable — retrying")
+            handler.postDelayed({ startWakeRecognition() }, 2000L)
+        }
+    }
+
+    private fun startCommandRecognition() {
+        if (!serviceReady) {
+            waitingForCommand = false
+            startWakeRecognition()
+            return
+        }
+
+        try {
+            recognizer?.close()
+        } catch (_: Exception) {
+        }
+
+        recognizer = Recognizer(model, SAMPLE_RATE)
+        speechService = SpeechService(recognizer, SAMPLE_RATE)
+        speechService?.startListening(this, 6000)
+        updateNotification("JARVIS active — listening for command")
+        Log.i(TAG, "Command recognition started")
+    }
+
+    private fun stopSpeechService() {
+        try {
+            speechService?.cancel()
+        } catch (_: Exception) {
+        }
+
+        try {
+            speechService?.shutdown()
+        } catch (_: Exception) {
+        }
+
+        speechService = null
+
+        try {
+            recognizer?.close()
+        } catch (_: Exception) {
+        }
+
+        recognizer = null
+    }
+
+    private fun extractText(json: String): String {
         return try {
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                16000,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuffer.coerceAtLeast(4096)
-            )
-
-            val ok = recorder.state == AudioRecord.STATE_INITIALIZED
-            try {
-                if (ok) recorder.startRecording()
-            } catch (_: Exception) {
-            }
-            try {
-                recorder.stop()
-            } catch (_: Exception) {
-            }
-            recorder.release()
-            ok
+            JSONObject(json).optString("text", "")
         } catch (_: Exception) {
-            false
+            ""
         }
     }
 
-    private fun scheduleWakeEngineRecovery() {
-        handler.postDelayed({
-            if (wakeStarted && !waitingForCommand) {
-                stopWakeDetector()
-                startWakeDetector()
-            }
-        }, 30000L)
+    private fun normalize(text: String): String {
+        return text.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
-    private fun stopWakeDetector() {
-        try {
-            wakeDetector?.stop()
-        } catch (_: Exception) {
-        }
-
-        try {
-            wakeDetector?.release()
-        } catch (_: Exception) {
-        }
-
-        wakeDetector = null
-        wakeStarted = false
+    private fun containsWakeWord(text: String): Boolean {
+        val t = normalize(text)
+        return t == "hey jarvis" ||
+            t.contains("hey jarvis") ||
+            t.contains("hey jarvis jarvis") ||
+            t.contains("hey jars")
     }
 
-    private fun onWakeWordDetected() {
+    private fun onWakeDetected() {
         handler.post {
             if (waitingForCommand) return@post
 
-            stopWakeDetector()
             waitingForCommand = true
+            stopSpeechService()
             updateNotification("JARVIS active — listening for command")
 
             speak("Yes") {
@@ -199,50 +319,31 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
                     null,
                     "jarvis_" + System.currentTimeMillis()
                 )
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "TTS failed", e)
             }
 
             handler.postDelayed(after, COMMAND_DELAY_MS)
         }
     }
 
-    private fun startCommandRecognition() {
-        if (!waitingForCommand) return
+    private fun finishCommand(raw: String?) {
+        val command = normalize(raw.orEmpty())
 
-        try {
-            speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-            speechRecognizer?.setRecognitionListener(this)
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-            }
-
-            speechRecognizer?.startListening(intent)
-        } catch (_: Exception) {
-            returnToWakeMode(700L)
+        if (command.isEmpty()) {
+            waitingForCommand = false
+            handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
+            return
         }
-    }
 
-    private fun returnToWakeMode(delay: Long = WAKE_RESTART_DELAY_MS) {
         waitingForCommand = false
-
-        try {
-            speechRecognizer?.cancel()
-        } catch (_: Exception) {
-        }
+        stopSpeechService()
+        launchJarvis(command)
 
         handler.postDelayed({
             updateNotification("Listening for “Hey Jarvis”")
-            startWakeDetector()
-        }, delay)
+            startWakeRecognition()
+        }, RESTART_DELAY_MS)
     }
 
     private fun launchJarvis(command: String) {
@@ -257,91 +358,87 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
         try {
             startActivity(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to launch JARVIS UI", e)
         }
     }
 
-    private fun normalize(text: String): String {
-        return text.lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+    override fun onPartialResult(hypothesis: String) {
+        if (!waitingForCommand && containsWakeWord(extractText(hypothesis))) {
+            onWakeDetected()
+        }
     }
 
-    private fun finishCommand(raw: String?) {
-        val command = normalize(raw.orEmpty())
+    override fun onResult(hypothesis: String) {
+        val text = extractText(hypothesis)
 
-        if (command.isEmpty()) {
-            returnToWakeMode()
+        if (!waitingForCommand) {
+            if (containsWakeWord(text)) onWakeDetected()
             return
         }
 
-        waitingForCommand = false
-        launchJarvis(command)
-
-        handler.postDelayed({
-            updateNotification("Listening for “Hey Jarvis”")
-            startWakeDetector()
-        }, WAKE_RESTART_DELAY_MS)
+        finishCommand(text)
     }
 
-    override fun onResults(results: Bundle?) {
-        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        finishCommand(list?.firstOrNull())
-    }
-
-    override fun onPartialResults(partialResults: Bundle?) {
-        // Partial results are intentionally ignored.
-    }
-
-    override fun onEndOfSpeech() {
-        // Final result/error controls the next state.
-    }
-
-    override fun onError(error: Int) {
+    override fun onFinalResult(hypothesis: String) {
         if (waitingForCommand) {
-            returnToWakeMode(500L)
+            finishCommand(extractText(hypothesis))
         }
     }
 
-    override fun onReadyForSpeech(params: Bundle?) {}
-    override fun onBeginningOfSpeech() {}
-    override fun onRmsChanged(rmsdB: Float) {}
-    override fun onBufferReceived(buffer: ByteArray?) {}
-    override fun onEvent(eventType: Int, params: Bundle?) {}
+    override fun onError(exception: Exception) {
+        Log.e(TAG, "Vosk audio error", exception)
+
+        if (!waitingForCommand) {
+            handler.postDelayed({ startWakeRecognition() }, 1000L)
+        } else {
+            waitingForCommand = false
+            handler.postDelayed({ startWakeRecognition() }, 700L)
+        }
+    }
+
+    override fun onTimeout() {
+        if (waitingForCommand) {
+            waitingForCommand = false
+            handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
+        } else {
+            handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
+        }
+    }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("en", "IN")
-            tts?.setSpeechRate(0.92f)
+            try {
+                tts?.language = Locale("en", "IN")
+                tts?.setSpeechRate(0.92f)
 
-            val voices = tts?.voices ?: emptySet()
-            val male = voices.firstOrNull {
-                val name = it.name.lowercase(Locale.US)
-                it.locale.language == "en" &&
-                    (name.contains("male") || name.contains("man")) &&
-                    !it.isNetworkConnectionRequired
-            }
+                val voices = tts?.voices ?: emptySet()
+                val male = voices.firstOrNull {
+                    val name = it.name.lowercase(Locale.US)
+                    it.locale.language == "en" &&
+                        (name.contains("male") || name.contains("man")) &&
+                        !it.isNetworkConnectionRequired
+                }
 
-            if (male != null) {
-                tts?.voice = male
+                if (male != null) tts?.voice = male
+            } catch (e: Exception) {
+                Log.e(TAG, "TTS voice setup failed", e)
             }
         }
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        stopWakeDetector()
+        stopSpeechService()
 
         try {
-            speechRecognizer?.destroy()
+            model?.close()
         } catch (_: Exception) {
         }
 
+        model = null
         tts?.stop()
         tts?.shutdown()
-
-        speechRecognizer = null
         tts = null
 
         super.onDestroy()
