@@ -55,6 +55,11 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         )
     }
 
+    private fun updateNotification(text: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
     private fun buildNotification(text: String): Notification {
         val intent = Intent(this, MainActivity::class.java)
         val pi = PendingIntent.getActivity(
