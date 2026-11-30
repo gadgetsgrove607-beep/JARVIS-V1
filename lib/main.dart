@@ -179,6 +179,9 @@ class _JarvisHomeState extends State<JarvisHome> {
     final endpoint=TextEditingController(text:p.getString('ai_endpoint')??'');
     final key=TextEditingController(text:p.getString('ai_key')??'');
     final accessKey=TextEditingController();
+    try {
+      accessKey.text=(await NativeBridge.call('getPorcupineAccessKey') ?? '').toString();
+    } catch (_) {}
     if(!mounted)return;
     showDialog(context:context,builder:(c)=>AlertDialog(
       title:const Text('JARVIS Settings'),
@@ -195,6 +198,7 @@ class _JarvisHomeState extends State<JarvisHome> {
           await p.setString('ai_endpoint',endpoint.text.trim());
           await p.setString('ai_key',key.text.trim());
           await NativeBridge.call('setPorcupineAccessKey', accessKey.text.trim());
+          await NativeBridge.call('startWakeService');
           if(c.mounted)Navigator.pop(c);
         },child:const Text('SAVE'))
       ]));
