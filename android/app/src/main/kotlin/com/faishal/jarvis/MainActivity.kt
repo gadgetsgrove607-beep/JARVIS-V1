@@ -42,22 +42,6 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
-                "getPorcupineAccessKey" -> {
-                    val key = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        .getString(PORCUPINE_ACCESS_KEY, "")
-                        .orEmpty()
-                    result.success(key)
-                }
-
-                "setPorcupineAccessKey" -> {
-                    val key = (call.arguments as? String)?.trim().orEmpty()
-                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit()
-                        .putString(PORCUPINE_ACCESS_KEY, key)
-                        .apply()
-                    result.success(true)
-                }
-
                 "startWakeService" -> {
                     startWakeService()
                     result.success(true)
@@ -101,8 +85,5 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    companion object {
-        const val PREFS_NAME = "jarvis_native_prefs"
-        const val PORCUPINE_ACCESS_KEY = "porcupine_access_key"
-    }
+
 }
