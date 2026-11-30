@@ -1,15 +1,11 @@
 package com.faishal.jarvis
 
-import ai.picovoice.porcupine.Porcupine
-import ai.picovoice.porcupine.PorcupineException
-import ai.picovoice.porcupine.PorcupineManager
-import ai.picovoice.porcupine.PorcupineManagerCallback
-import ai.picovoice.porcupine.PorcupineManagerErrorCallback
 import android.app.*
 import android.content.Intent
 import android.os.*
 import android.speech.*
 import android.speech.tts.TextToSpeech
+import com.openwakeword.OpenWakeWord
 import java.util.Locale
 
 class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
@@ -23,7 +19,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var porcupineManager: PorcupineManager? = null
+    private var wakeDetector: OpenWakeWord? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var waitingForCommand = false
@@ -36,10 +32,10 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification("Wake word: JARVIS"))
+        startForeground(NOTIFICATION_ID, buildNotification("Wake word: Hey Jarvis"))
 
         if (!wakeStarted) {
-            startPorcupine()
+            startWakeDetector()
         }
 
         return START_STICKY
@@ -78,63 +74,47 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
             .build()
     }
 
-    private fun accessKey(): String {
-        return getSharedPreferences(
-            MainActivity.PREFS_NAME,
-            MODE_PRIVATE
-        ).getString(MainActivity.PORCUPINE_ACCESS_KEY, "")?.trim().orEmpty()
-    }
-
-    private fun startPorcupine() {
+    private fun startWakeDetector() {
         handler.post {
             if (wakeStarted || waitingForCommand) return@post
 
-            val key = accessKey()
-            if (key.isEmpty()) {
-                updateNotification("Set Picovoice AccessKey in JARVIS Settings")
-                return@post
-            }
-
             try {
-                porcupineManager?.delete()
-                porcupineManager = PorcupineManager.Builder()
-                    .setAccessKey(key)
-                    .setKeyword(Porcupine.BuiltInKeyword.JARVIS)
-                    .setSensitivity(0.55f)
-                    .setErrorCallback(object : PorcupineManagerErrorCallback {
-                        override fun invoke(error: PorcupineException) {
-                            updateNotification("Wake engine error")
-                            handler.postDelayed({
-                                stopPorcupine()
-                                startPorcupine()
-                            }, 1500L)
-                        }
-                    })
-                    .build(
-                        applicationContext,
-                        PorcupineManagerCallback {
-                            onWakeWordDetected()
-                        }
-                    )
+                wakeDetector?.stop()
+                wakeDetector?.release()
+                wakeDetector = OpenWakeWord.Builder(applicationContext)
+                    .setModel(OpenWakeWord.BuiltInModel.HEY_JARVIS)
+                    .setThreshold(0.50f)
+                    .setDebounceMs(2000L)
+                    .build()
 
-                porcupineManager?.start()
+                wakeDetector?.start {
+                    onWakeWordDetected()
+                }
+
                 wakeStarted = true
-                updateNotification("Listening for “Jarvis”")
+                updateNotification("Listening for “Hey Jarvis”")
             } catch (_: Exception) {
                 wakeStarted = false
                 updateNotification("Wake engine unavailable")
                 handler.postDelayed({
-                    startPorcupine()
+                    startWakeDetector()
                 }, 1500L)
             }
         }
     }
 
-    private fun stopPorcupine() {
+    private fun stopWakeDetector() {
         try {
-            porcupineManager?.stop()
+            wakeDetector?.stop()
         } catch (_: Exception) {
         }
+
+        try {
+            wakeDetector?.release()
+        } catch (_: Exception) {
+        }
+
+        wakeDetector = null
         wakeStarted = false
     }
 
@@ -142,7 +122,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         handler.post {
             if (waitingForCommand) return@post
 
-            stopPorcupine()
+            stopWakeDetector()
             waitingForCommand = true
             updateNotification("JARVIS active — listening for command")
 
@@ -202,8 +182,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         }
 
         handler.postDelayed({
-            updateNotification("Listening for “Jarvis”")
-            startPorcupine()
+            updateNotification("Listening for “Hey Jarvis”")
+            startWakeDetector()
         }, delay)
     }
 
@@ -226,7 +206,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     private fun normalize(text: String): String {
         return text.lowercase(Locale.US)
             .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(Regex("\s+"), " ")
             .trim()
     }
 
@@ -242,8 +222,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         launchJarvis(command)
 
         handler.postDelayed({
-            updateNotification("Listening for “Jarvis”")
-            startPorcupine()
+            updateNotification("Listening for “Hey Jarvis”")
+            startWakeDetector()
         }, WAKE_RESTART_DELAY_MS)
     }
 
@@ -253,7 +233,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     override fun onPartialResults(partialResults: Bundle?) {
-        // Partial results are intentionally ignored. They must not restart the mic.
+        // Partial results are intentionally ignored.
     }
 
     override fun onEndOfSpeech() {
@@ -293,12 +273,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        stopPorcupine()
-
-        try {
-            porcupineManager?.delete()
-        } catch (_: Exception) {
-        }
+        stopWakeDetector()
 
         try {
             speechRecognizer?.destroy()
@@ -308,7 +283,6 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         tts?.stop()
         tts?.shutdown()
 
-        porcupineManager = null
         speechRecognizer = null
         tts = null
 
