@@ -42,12 +42,21 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
     override fun onCreate() {
         super.onCreate()
+
+        // Enter microphone foreground-service mode immediately.
         createNotificationChannel()
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification("Starting JARVIS voice engine")
+        )
+
         tts = TextToSpeech(this, this)
+        Log.i(TAG, "JARVIS wake service created")
         prepareBundledModel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Re-assert foreground state if Android recreates the service.
         startForeground(
             NOTIFICATION_ID,
             buildNotification(
