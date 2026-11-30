@@ -42,6 +42,13 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "getPorcupineAccessKey" -> {
+                    val key = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .getString(PORCUPINE_ACCESS_KEY, "")
+                        .orEmpty()
+                    result.success(key)
+                }
+
                 "setPorcupineAccessKey" -> {
                     val key = (call.arguments as? String)?.trim().orEmpty()
                     getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
