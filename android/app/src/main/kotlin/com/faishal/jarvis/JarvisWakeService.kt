@@ -10,13 +10,8 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.RecognitionListener
 import org.vosk.android.SpeechService
-import java.io.BufferedInputStream
-import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import org.vosk.android.StorageService
 import java.util.Locale
-import java.util.zip.ZipInputStream
 
 class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
 
@@ -25,12 +20,11 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         private const val TAG = "JARVIS_VOSK"
         private const val CHANNEL_ID = "jarvis_wake"
         private const val NOTIFICATION_ID = 4101
-        private const val MODEL_NAME = "vosk-model-small-en-us-0.15"
-        private const val MODEL_URL =
-            "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+        private const val MODEL_ASSET = "model-en-us"
+        private const val MODEL_TARGET = "jarvis-model"
         private const val SAMPLE_RATE = 16000f
-        private const val COMMAND_DELAY_MS = 550L
-        private const val RESTART_DELAY_MS = 400L
+        private const val COMMAND_DELAY_MS = 800L
+        private const val RESTART_DELAY_MS = 500L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -40,17 +34,32 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     private var tts: TextToSpeech? = null
     private var waitingForCommand = false
     private var serviceReady = false
-    private var modelLoading = false
+    private var modelUnpackStarted = false
+    private var restartScheduled = false
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         tts = TextToSpeech(this, this)
-        Thread { prepareModel() }.start()
+
+        /*
+         * The English model is packaged inside the APK by the
+         * com.alphacephei:vosk-model-en dependency.
+         *
+         * StorageService copies it to app external files and uses the
+         * bundled uuid to avoid copying it again on every service start.
+         */
+        prepareBundledModel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification("Starting offline voice engine"))
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification(
+                if (serviceReady) "Listening for “Hey Jarvis”"
+                else "Starting offline voice engine"
+            )
+        )
 
         if (serviceReady && speechService == null && !waitingForCommand) {
             startWakeRecognition()
@@ -60,7 +69,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     private fun createNotificationChannel() {
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
                 "JARVIS Voice Assistant",
@@ -70,8 +80,12 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     private fun updateNotification(text: String) {
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(text))
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(text))
+        } catch (e: Exception) {
+            Log.e(TAG, "Notification update failed", e)
+        }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -92,138 +106,72 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
             .build()
     }
 
-    private fun prepareModel() {
+    private fun prepareBundledModel() {
+        if (modelUnpackStarted) return
+        modelUnpackStarted = true
+
+        updateNotification("Preparing offline voice model")
+
         try {
-            val modelDir = File(filesDir, MODEL_NAME)
-            val modelConfig = File(modelDir, "conf/model.conf")
-
-            if (!modelConfig.exists()) {
-                handler.post {
-                    modelLoading = true
-                    updateNotification("Downloading offline voice model (40 MB)")
-                }
-
-                downloadAndExtractModel(modelDir)
-            }
-
-            handler.post {
-                updateNotification("Loading offline voice model")
-            }
-
-            val loadedModel = Model(modelDir.absolutePath)
-
-            synchronized(this) {
-                model = loadedModel
-                serviceReady = true
-                modelLoading = false
-            }
-
-            handler.post {
-                updateNotification("Listening for “Hey Jarvis”")
-                startWakeRecognition()
+            val assets = assets.list(MODEL_ASSET)
+            if (assets == null || assets.isEmpty()) {
+                throw IllegalStateException(
+                    "Bundled Vosk model asset '$MODEL_ASSET' is missing"
+                )
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Model initialization failed", e)
-            handler.post {
-                modelLoading = false
-                serviceReady = false
-                updateNotification("Voice model error — retrying")
-                handler.postDelayed({ Thread { prepareModel() }.start() }, 5000L)
-            }
+            modelUnpackStarted = false
+            Log.e(TAG, "Bundled model check failed", e)
+            updateNotification("Voice model missing")
+            scheduleModelRetry()
+            return
         }
+
+        StorageService.unpack(
+            applicationContext,
+            MODEL_ASSET,
+            MODEL_TARGET,
+            { loadedModel ->
+                model = loadedModel
+                serviceReady = true
+                updateNotification("Listening for “Hey Jarvis”")
+                startWakeRecognition()
+                Log.i(TAG, "Bundled Vosk model ready")
+            },
+            { exception ->
+                serviceReady = false
+                modelUnpackStarted = false
+                Log.e(TAG, "Vosk model unpack failed", exception)
+                updateNotification("Voice model error — retrying")
+                scheduleModelRetry()
+            }
+        )
     }
 
-    private fun downloadAndExtractModel(targetDir: File) {
-        val zipFile = File(cacheDir, "$MODEL_NAME.zip")
+    private fun scheduleModelRetry() {
+        if (restartScheduled) return
+        restartScheduled = true
 
-        val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000
-            readTimeout = 30000
-            requestMethod = "GET"
-            connect()
-        }
-
-        if (connection.responseCode !in 200..299) {
-            throw IllegalStateException("Model download failed: HTTP ${connection.responseCode}")
-        }
-
-        BufferedInputStream(connection.inputStream).use { input ->
-            FileOutputStream(zipFile).use { output ->
-                val buffer = ByteArray(32 * 1024)
-                var total = 0L
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    output.write(buffer, 0, read)
-                    total += read
-                    if (total % (1024 * 1024) < read) {
-                        val mb = total / (1024 * 1024)
-                        handler.post {
-                            updateNotification("Downloading voice model: ${mb} MB")
-                        }
-                    }
-                }
-            }
-        }
-
-        connection.disconnect()
-
-        if (targetDir.exists()) targetDir.deleteRecursively()
-        targetDir.mkdirs()
-
-        ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zip ->
-            var entry = zip.nextEntry
-            val prefix = "$MODEL_NAME/"
-
-            while (entry != null) {
-                val rawName = entry.name
-                if (rawName.startsWith(prefix)) {
-                    val relative = rawName.removePrefix(prefix)
-                    if (relative.isNotEmpty()) {
-                        val out = File(targetDir, relative)
-                        val canonicalTarget = targetDir.canonicalPath + File.separator
-                        if (!out.canonicalPath.startsWith(canonicalTarget)) {
-                            throw SecurityException("Unsafe model path")
-                        }
-
-                        if (entry.isDirectory) {
-                            out.mkdirs()
-                        } else {
-                            out.parentFile?.mkdirs()
-                            FileOutputStream(out).use { output ->
-                                val buffer = ByteArray(32 * 1024)
-                                while (true) {
-                                    val read = zip.read(buffer)
-                                    if (read <= 0) break
-                                    output.write(buffer, 0, read)
-                                }
-                            }
-                        }
-                    }
-                }
-                zip.closeEntry()
-                entry = zip.nextEntry
-            }
-        }
-
-        zipFile.delete()
-
-        if (!File(targetDir, "conf/model.conf").exists()) {
-            throw IllegalStateException("Downloaded model is incomplete")
-        }
+        handler.postDelayed({
+            restartScheduled = false
+            prepareBundledModel()
+        }, 5000L)
     }
 
     private fun startWakeRecognition() {
-        if (!serviceReady || waitingForCommand) return
+        if (!serviceReady || model == null || waitingForCommand) return
 
         stopSpeechService()
 
         try {
-            recognizer = Recognizer(model, SAMPLE_RATE)
+            val localModel = model ?: return
+
+            recognizer = Recognizer(localModel, SAMPLE_RATE)
             speechService = SpeechService(recognizer, SAMPLE_RATE)
 
             waitingForCommand = false
             speechService?.startListening(this)
+
             updateNotification("Listening for “Hey Jarvis”")
             Log.i(TAG, "Wake recognition started")
         } catch (e: Exception) {
@@ -234,22 +182,28 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     private fun startCommandRecognition() {
-        if (!serviceReady) {
+        val localModel = model
+
+        if (!serviceReady || localModel == null) {
             waitingForCommand = false
             startWakeRecognition()
             return
         }
 
         try {
-            recognizer?.close()
-        } catch (_: Exception) {
-        }
+            stopSpeechService()
 
-        recognizer = Recognizer(model, SAMPLE_RATE)
-        speechService = SpeechService(recognizer, SAMPLE_RATE)
-        speechService?.startListening(this, 6000)
-        updateNotification("JARVIS active — listening for command")
-        Log.i(TAG, "Command recognition started")
+            recognizer = Recognizer(localModel, SAMPLE_RATE)
+            speechService = SpeechService(recognizer, SAMPLE_RATE)
+
+            speechService?.startListening(this, 6000)
+            updateNotification("JARVIS active — listening for command")
+            Log.i(TAG, "Command recognition started")
+        } catch (e: Exception) {
+            Log.e(TAG, "Command recognition start failed", e)
+            waitingForCommand = false
+            handler.postDelayed({ startWakeRecognition() }, 700L)
+        }
     }
 
     private fun stopSpeechService() {
@@ -290,9 +244,9 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
     private fun containsWakeWord(text: String): Boolean {
         val t = normalize(text)
+
         return t == "hey jarvis" ||
             t.contains("hey jarvis") ||
-            t.contains("hey jarvis jarvis") ||
             t.contains("hey jars")
     }
 
@@ -398,12 +352,8 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
     }
 
     override fun onTimeout() {
-        if (waitingForCommand) {
-            waitingForCommand = false
-            handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
-        } else {
-            handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
-        }
+        waitingForCommand = false
+        handler.postDelayed({ startWakeRecognition() }, RESTART_DELAY_MS)
     }
 
     override fun onInit(status: Int) {
@@ -420,7 +370,9 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
                         !it.isNetworkConnectionRequired
                 }
 
-                if (male != null) tts?.voice = male
+                if (male != null) {
+                    tts?.voice = male
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "TTS voice setup failed", e)
             }
@@ -437,6 +389,9 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
         }
 
         model = null
+        serviceReady = false
+        modelUnpackStarted = false
+
         tts?.stop()
         tts?.shutdown()
         tts = null
