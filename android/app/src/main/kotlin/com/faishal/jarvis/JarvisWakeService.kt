@@ -83,7 +83,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
                 wakeDetector?.release()
                 wakeDetector = OpenWakeWord.Builder(applicationContext)
                     .setModel(OpenWakeWord.BuiltInModel.HEY_JARVIS)
-                    .setThreshold(0.50f)
+                    .setThreshold(0.35f)
                     .setDebounceMs(2000L)
                     .build()
 
