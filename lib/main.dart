@@ -1,204 +1,277 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:speech_to_text/speech_to_text.dart' as stt;
-import 'package:flutter_tts/flutter_tts.dart';
-import 'package:permission_handler/permission_handler.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:http/http.dart' as http;
 
-void main() => runApp(const JarvisApp());
-
-class NativeBridge {
-  static const MethodChannel _ch = MethodChannel('com.faishal.jarvis/control');
-  static Future<dynamic> call(String method, [dynamic args]) => _ch.invokeMethod(method, args);
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const JarvisApp());
 }
 
 class JarvisApp extends StatelessWidget {
   const JarvisApp({super.key});
+
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    debugShowCheckedModeBanner: false, title: 'JARVIS',
-    theme: ThemeData.dark(useMaterial3: true), home: const JarvisHome(),
-  );
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'JARVIS V2',
+      theme: ThemeData(
+        brightness: Brightness.dark,
+        useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFF070A0F),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF55D6FF),
+          brightness: Brightness.dark,
+        ),
+      ),
+      home: const JarvisHome(),
+    );
+  }
 }
 
 class JarvisHome extends StatefulWidget {
   const JarvisHome({super.key});
-  @override State<JarvisHome> createState() => _JarvisHomeState();
+
+  @override
+  State<JarvisHome> createState() => _JarvisHomeState();
 }
 
 class _JarvisHomeState extends State<JarvisHome> {
-  final speech = stt.SpeechToText();
-  final tts = FlutterTts();
-  final command = TextEditingController();
-  bool listening=false, busy=false, accessibility=false, wakeEnabled=false;
-  String status='READY', last='';
+  static const channel = MethodChannel('jarvis.v2/voice');
+
+  String status = 'READY';
+  String detail = 'Wake engine is idle';
+  bool running = false;
+  final List<String> events = [];
 
   @override
   void initState() {
     super.initState();
-    NativeBridge._ch.setMethodCallHandler((call) async {
-      if (call.method == 'wakeCommand') {
-        final text = (call.arguments ?? '').toString().trim();
-        if (text.isNotEmpty) await _run(text);
+    channel.setMethodCallHandler((call) async {
+      if (call.method == 'voiceStatus') {
+        final map = Map<String, dynamic>.from(call.arguments as Map);
+        setState(() {
+          status = (map['status'] ?? 'READY').toString();
+          detail = (map['detail'] ?? '').toString();
+          running = map['running'] == true;
+        });
+      }
+      if (call.method == 'command') {
+        final text = (call.arguments ?? '').toString();
+        setState(() {
+          events.insert(0, text);
+          if (events.length > 8) events.removeLast();
+          status = 'EXECUTING';
+          detail = text;
+        });
       }
     });
-    _refreshAccessibility();
-    _setupVoice();
   }
 
-  Future<void> _setupVoice() async {
+  Future<void> start() async {
     try {
-      await tts.setLanguage('en-IN');
-      await tts.setSpeechRate(.48);
-      await tts.setPitch(.94);
-      final voices = await tts.getVoices;
-      if (voices is List) {
-        for (final v in voices) {
-          if (v is Map) {
-            final name = (v['name'] ?? '').toString().toLowerCase();
-            final locale = (v['locale'] ?? '').toString().toLowerCase();
-            if (locale.startsWith('en') && (name.contains('male') || name.contains('man'))) {
-              await tts.setVoice({'name': v['name'], 'locale': v['locale']});
-              break;
-            }
-          }
-        }
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _refreshAccessibility() async {
-    try {
-      final v=await NativeBridge.call('isAccessibilityEnabled');
-      setState(()=>accessibility=v==true);
+      await channel.invokeMethod('startVoice');
+      setState(() {
+        running = true;
+        status = 'STARTING';
+        detail = 'Starting microphone service';
+      });
+    } on PlatformException catch (e) {
+      setState(() {
+        status = 'ERROR';
+        detail = e.message ?? 'Unable to start voice service';
+      });
     }
-    } catch (_) {}
-    // Wake word is independent of Accessibility permission.
-    // Accessibility is only required for phone UI automation.
-    await _startWake();
   }
 
-  Future<void> _startWake() async {
-    try {
-      final mic = await Permission.microphone.request();
-      if (!mic.isGranted) return;
-      if (await Permission.notification.isDenied) await Permission.notification.request();
-      await NativeBridge.call('startWakeService');
-      if (mounted) setState(() => wakeEnabled=true);
-    } catch (_) {}
-  }
-
-  Future<void> _say(String s) async {
-    await tts.setLanguage('en-IN');
-    await tts.setSpeechRate(.48);
-    await tts.setPitch(.94);
-    await tts.speak(s);
-  }
-
-  Future<void> _listen() async {
-    if (listening) { await speech.stop(); setState(()=>listening=false); return; }
-    final ok=await speech.initialize(
-      onStatus: (s)=>setState(()=>listening=s=='listening'),
-      onError: (_) => setState(()=>listening=false),
-    );
-    if (!ok) { _say('Speech recognition available nahi hai.'); return; }
-    setState(()=>listening=true);
-    await speech.listen(localeId:'en_IN', onResult:(r){
-      setState(()=>command.text=r.recognizedWords);
-      if (r.finalResult) { setState(()=>listening=false); _run(command.text); }
+  Future<void> stop() async {
+    await channel.invokeMethod('stopVoice');
+    setState(() {
+      running = false;
+      status = 'READY';
+      detail = 'Wake engine stopped';
     });
   }
 
-  Future<void> _run(String text) async {
-    if (text.trim().isEmpty) return;
-    setState((){busy=true; status='THINKING'; last=text;});
+  Future<void> manual() async {
     try {
-      final action=await _parse(text);
-      setState(()=>status='EXECUTING');
-      final result=await NativeBridge.call('executeActions', jsonEncode(action));
-      final msg=(result is String && result.isNotEmpty) ? result : 'Done.';
-      setState(()=>status='DONE');
-      await _say(msg);
-    } catch(e) {
-      setState(()=>status='ERROR');
-      await _say('I could not complete that command.');
-    } finally { setState(()=>busy=false); }
-  }
-
-  Future<Map<String,dynamic>> _parse(String text) async {
-    final t=text.toLowerCase().trim();
-    String? app;
-    if (t.contains('chrome')) app='com.android.chrome';
-    else if (t.contains('youtube')) app='com.google.android.youtube';
-    else if (t.contains('instagram')) app='com.instagram.android';
-    else if (t.contains('whatsapp')) app='com.whatsapp';
-    else if (t.contains('settings')) app='com.android.settings';
-
-    if (app != null && (t.contains('open') || t.contains('khol') || t.contains('launch'))) return {'actions':[{'type':'open_app','package':app}]};
-    if (t.contains('back') || t.contains('peeche')) return {'actions':[{'type':'back'}]};
-    if (t.contains('home')) return {'actions':[{'type':'home'}]};
-    if (t.contains('scroll') && (t.contains('down') || t.contains('neeche'))) return {'actions':[{'type':'scroll','direction':'down'}]};
-    if (t.contains('scroll') && (t.contains('up') || t.contains('upar'))) return {'actions':[{'type':'scroll','direction':'up'}]};
-    final m=RegExp(r'(?:type|likho|likh do|message)\s+(.+)',caseSensitive:false).firstMatch(text);
-    if (m != null) return {'actions':[{'type':'type_text','text':m.group(1)}]};
-    final prefs=await SharedPreferences.getInstance();
-    final endpoint=prefs.getString('ai_endpoint'), key=prefs.getString('ai_key');
-    if (endpoint != null && endpoint.isNotEmpty) {
-      final headers={'Content-Type':'application/json', if(key!=null && key.isNotEmpty)'Authorization':'Bearer $key'};
-      final r=await http.post(Uri.parse(endpoint),headers:headers,body:jsonEncode({'command':text,'response_format':'jarvis_actions'})).timeout(const Duration(seconds:20));
-      if(r.statusCode>=200 && r.statusCode<300) return Map<String,dynamic>.from(jsonDecode(r.body));
+      await channel.invokeMethod('manualCommand');
+    } on PlatformException catch (e) {
+      setState(() {
+        status = 'ERROR';
+        detail = e.message ?? 'Unable to start manual mode';
+      });
     }
-    throw Exception('Unsupported command');
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: const Color(0xFF05070B),
-    appBar: AppBar(title: const Text('JARVIS'), backgroundColor: Colors.transparent,
-      actions:[IconButton(onPressed:_openSettings,icon:const Icon(Icons.settings))]),
-    body: Padding(padding:const EdgeInsets.all(20),child:Column(children:[
-      const Spacer(),
-      Text(status,style:TextStyle(color:status=='ERROR'?Colors.redAccent:Colors.cyanAccent,fontWeight:FontWeight.bold,letterSpacing:3)),
-      const SizedBox(height:18),
-      Container(width:150,height:150,decoration:BoxDecoration(shape:BoxShape.circle,border:Border.all(color:Colors.cyanAccent,width:2),boxShadow:[BoxShadow(color:Colors.cyanAccent.withOpacity(.25),blurRadius:35)]),
-        child:Icon(listening?Icons.mic:Icons.memory,size:62,color:Colors.cyanAccent)),
-      const SizedBox(height:28),
-      Text(last.isEmpty?'How can I help you?':last,textAlign:TextAlign.center,style:const TextStyle(fontSize:18)),
-      const SizedBox(height:20),
-      TextField(controller:command,onSubmitted:_run,decoration:InputDecoration(hintText:'Type a command...',suffixIcon:IconButton(onPressed:busy?null:()=>_run(command.text),icon:const Icon(Icons.send)),border:const OutlineInputBorder())),
-      const SizedBox(height:14),
-      SizedBox(width:double.infinity,height:52,child:FilledButton.icon(onPressed:busy?null:_listen,icon:Icon(listening?Icons.stop:Icons.mic),label:Text(listening?'STOP LISTENING':'TALK TO JARVIS'))),
-      const SizedBox(height:12),
-      Text(accessibility?'ACCESSIBILITY: ENABLED':'ACCESSIBILITY: DISABLED',style:TextStyle(fontSize:12,color:accessibility?Colors.greenAccent:Colors.orangeAccent)),
-      if (wakeEnabled) const Padding(padding:EdgeInsets.only(top:6),child:Text('WAKE WORD: ON',style:TextStyle(fontSize:11,color:Colors.cyanAccent))),
-      const Spacer(),
-    ])),
-  );
+  Widget build(BuildContext context) {
+    final active = running && status != 'ERROR';
+    return Scaffold(
+      body: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, c) {
+            final wide = c.maxWidth >= 760;
+            return Padding(
+              padding: const EdgeInsets.all(24),
+              child: wide
+                  ? Row(children: [
+                      Expanded(flex: 6, child: _orbPanel(active)),
+                      const SizedBox(width: 24),
+                      Expanded(flex: 5, child: _sidePanel()),
+                    ])
+                  : ListView(
+                      children: [
+                        _topBar(),
+                        const SizedBox(height: 20),
+                        _orbPanel(active),
+                        const SizedBox(height: 20),
+                        _sidePanel(),
+                      ],
+                    ),
+            );
+          },
+        ),
+      ),
+    );
+  }
 
-  Future<void> _openSettings() async {
-    final p=await SharedPreferences.getInstance();
-    final endpoint=TextEditingController(text:p.getString('ai_endpoint')??'');
-    final key=TextEditingController(text:p.getString('ai_key')??'');
-    if(!mounted)return;
-    showDialog(context:context,builder:(c)=>AlertDialog(
-      title:const Text('JARVIS Settings'),
-      content:SingleChildScrollView(child:Column(children:[
-        TextField(controller:endpoint,decoration:const InputDecoration(labelText:'AI endpoint')),
-        TextField(controller:key,obscureText:true,decoration:const InputDecoration(labelText:'AI API key')),
-        const Text('Wake word: “Hey Jarvis” — works offline on-device.'),
-        const SizedBox(height:16),
-        const Text('Accessibility permission is required for phone UI automation.')
-      ])),
-      actions:[
-        TextButton(onPressed:() async {await NativeBridge.call('openAccessibilitySettings');},child:const Text('Accessibility')),
-        TextButton(onPressed:() async {
-          await p.setString('ai_endpoint',endpoint.text.trim());
-          await p.setString('ai_key',key.text.trim());
-          await NativeBridge.call('startWakeService');
-          if(c.mounted)Navigator.pop(c);
-        },child:const Text('SAVE'))
-      ]));
+  Widget _topBar() {
+    return Row(
+      children: [
+        const Icon(Icons.auto_awesome, size: 28),
+        const SizedBox(width: 10),
+        const Text('JARVIS', style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800)),
+        const Spacer(),
+        _pill('MIC', running),
+        const SizedBox(width: 8),
+        _pill('WAKE', running),
+      ],
+    );
+  }
+
+  Widget _orbPanel(bool active) {
+    return Card(
+      color: const Color(0xFF0B111A),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 38),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (MediaQuery.of(context).size.width < 760) _topBar(),
+            const SizedBox(height: 20),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 400),
+              width: active ? 220 : 190,
+              height: active ? 220 : 190,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  width: 2,
+                  color: active ? const Color(0xFF55D6FF) : const Color(0xFF38414E),
+                ),
+                boxShadow: active
+                    ? [
+                        const BoxShadow(
+                          color: Color(0x6655D6FF),
+                          blurRadius: 45,
+                          spreadRadius: 8,
+                        ),
+                      ]
+                    : null,
+              ),
+              child: Center(
+                child: Icon(
+                  active ? Icons.graphic_eq : Icons.mic_none_rounded,
+                  size: 74,
+                  color: active ? const Color(0xFF55D6FF) : Colors.white54,
+                ),
+              ),
+            ),
+            const SizedBox(height: 28),
+            Text(
+              status,
+              style: const TextStyle(
+                fontSize: 30,
+                letterSpacing: 4,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(detail, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white54)),
+            const SizedBox(height: 28),
+            FilledButton.icon(
+              onPressed: running ? stop : start,
+              icon: Icon(running ? Icons.stop_rounded : Icons.play_arrow_rounded),
+              label: Text(running ? 'STOP WAKE ENGINE' : 'START WAKE ENGINE'),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: manual,
+              icon: const Icon(Icons.keyboard_voice_rounded),
+              label: const Text('MANUAL COMMAND'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sidePanel() {
+    return Column(
+      children: [
+        _infoCard('WAKE PHRASES', const [
+          'Hey Jarvis',
+          'Hi Jarvis',
+          'Hii Jarvis',
+          'Hello Jarvis',
+          'Jarvis',
+        ]),
+        const SizedBox(height: 14),
+        _infoCard('ACTIVITY', events.isEmpty ? ['No commands yet'] : events),
+        const SizedBox(height: 14),
+        const Text(
+          'For reliable long-running voice service, keep JARVIS battery usage unrestricted.',
+          style: TextStyle(color: Colors.white38, fontSize: 12),
+        ),
+      ],
+    );
+  }
+
+  Widget _infoCard(String title, List<String> rows) {
+    return Card(
+      color: const Color(0xFF0B111A),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: const TextStyle(letterSpacing: 1.5, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 12),
+            for (final row in rows)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  children: [
+                    const Icon(Icons.chevron_right_rounded, size: 16, color: Colors.white38),
+                    const SizedBox(width: 5),
+                    Expanded(child: Text(row, style: const TextStyle(color: Colors.white70))),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _pill(String label, bool on) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(99),
+        border: Border.all(color: on ? const Color(0xFF55D6FF) : Colors.white24),
+      ),
+      child: Text(label, style: TextStyle(fontSize: 11, color: on ? const Color(0xFF55D6FF) : Colors.white54)),
+    );
   }
 }
