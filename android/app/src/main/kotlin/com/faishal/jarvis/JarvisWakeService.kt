@@ -5,6 +5,10 @@ import android.content.Intent
 import android.os.*
 import android.speech.*
 import android.speech.tts.TextToSpeech
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.content.pm.PackageManager
 import com.openwakeword.OpenWakeWord
 import java.util.Locale
 
@@ -76,6 +80,12 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
     private fun startWakeDetector() {
         handler.post {
+            if (!hasWorkingMicrophone()) {
+                wakeStarted = false
+                updateNotification("Microphone unavailable — check permission")
+                handler.postDelayed({ startWakeDetector() }, 3000L)
+                return@post
+            }
             if (wakeStarted || waitingForCommand) return@post
 
             try {
@@ -93,6 +103,7 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
 
                 wakeStarted = true
                 updateNotification("Listening for “Hey Jarvis”")
+                scheduleWakeEngineRecovery()
             } catch (_: Exception) {
                 wakeStarted = false
                 updateNotification("Wake engine unavailable")
@@ -101,6 +112,53 @@ class JarvisWakeService : Service(), RecognitionListener, TextToSpeech.OnInitLis
                 }, 1500L)
             }
         }
+    }
+
+    private fun hasWorkingMicrophone(): Boolean {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+
+        val minBuffer = AudioRecord.getMinBufferSize(
+            16000,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+
+        if (minBuffer <= 0) return false
+
+        return try {
+            val recorder = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                16000,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuffer.coerceAtLeast(4096)
+            )
+
+            val ok = recorder.state == AudioRecord.STATE_INITIALIZED
+            try {
+                if (ok) recorder.startRecording()
+            } catch (_: Exception) {
+            }
+            try {
+                recorder.stop()
+            } catch (_: Exception) {
+            }
+            recorder.release()
+            ok
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun scheduleWakeEngineRecovery() {
+        handler.postDelayed({
+            if (wakeStarted && !waitingForCommand) {
+                stopWakeDetector()
+                startWakeDetector()
+            }
+        }, 30000L)
     }
 
     private fun stopWakeDetector() {
